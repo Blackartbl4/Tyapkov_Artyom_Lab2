@@ -5,7 +5,9 @@ from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler, TargetEncoder
-
+from sklearn.experimental import enable_iterative_imputer
+from sklearn.impute import IterativeImputer, SimpleImputer
+from sklearn.model_selection import KFold
 
 def _clean_renovation(val):
     if pd.isna(val):
@@ -41,7 +43,7 @@ class ApartmentCleaner(BaseEstimator, TransformerMixin):
         self.fix_kitchen_overflow = fix_kitchen_overflow
 
     def _base_clean(self, X: pd.DataFrame) -> pd.DataFrame:
-        df = X.copy()
+        df = X.copy().reset_index(drop=True)
 
         # 1. Комнаты -> is_studio + rooms_num
         rooms_str = df["rooms"].astype(str).str.strip().str.lower()
@@ -211,9 +213,8 @@ class ApartmentCleaner(BaseEstimator, TransformerMixin):
                     4.0, df.loc[mask_over, "total_area"] - df.loc[mask_over, "living_area"]
                 )
 
-        # 6. Новые признаки (year_built убираем после расчёта house_age, чтобы не было коллинеарности!)
+        # 6. Новые признаки
         df["house_age"] = 2026 - df["year_built"]
-        df["floor_ratio"] = df["floor"] / df["floors_total"].clip(lower=1)
         df["is_first_floor"] = (df["floor"] == 1).astype(int)
         df["is_last_floor"] = (df["floor"] == df["floors_total"]).astype(int)
         df["useful_area_ratio"] = (
@@ -221,6 +222,9 @@ class ApartmentCleaner(BaseEstimator, TransformerMixin):
         ).clip(0.3, 1.3)
         df["log_response_time"] = np.log1p(df["response_time_hours"].clip(lower=0))
         df["log_total_area"] = np.log1p(df["total_area"].clip(lower=1))
+        df["log_living_area"] = np.log1p(df["living_area"].clip(lower=0))
+        df["log_kitchen_area"] = np.log1p(df["kitchen_area"].clip(lower=0))
+        df["log_distance_to_center"] = np.log1p(df["distance_to_center_km"].clip(lower=0))
 
         cols_to_drop = ["listing_id", "publication_date", "rooms", "response_time_hours", "year_built", "_five_year"]
         df = df.drop(columns=[c for c in cols_to_drop if c in df.columns])
@@ -233,8 +237,9 @@ NUM_FEATURES = [
     "total_area", "living_area", "kitchen_area", "ceiling_height", "renovation",
     "furniture", "appliances", "balcony", "parking", "metro_distance_m",
     "distance_to_center_km", "pets_allowed", "seller_type", "photos_count",
-    "owner_rating", "house_age", "floor_ratio", "is_first_floor",
-    "is_last_floor", "useful_area_ratio", "log_response_time", "log_total_area",
+    "owner_rating", "house_age", "is_first_floor", "is_last_floor",
+    "useful_area_ratio", "log_response_time", "log_total_area",
+    "log_living_area", "log_kitchen_area", "log_distance_to_center",
 ]
 
 CAT_FEATURES = ["district", "house_type"]
@@ -245,16 +250,23 @@ def build_preprocessor(
     max_valid_total_area=200.0,
     fix_kitchen_overflow=False,
     cat_encoding="target",
+    use_iterative_imputer=False,
     random_state=43,
 ) -> Pipeline:
+    if use_iterative_imputer:
+        imputer = IterativeImputer(random_state=random_state, max_iter=10)
+    else:
+        imputer = SimpleImputer(strategy="median")
+
     num_pipe = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
+        ("imputer", imputer),
         ("scaler", StandardScaler()),
     ])
 
     if cat_encoding == "target":
+        cv_splitter = KFold(n_splits=5, shuffle=True, random_state=random_state)
         cat_pipe = Pipeline([
-            ("target_enc", TargetEncoder(target_type="continuous", smooth="auto", cv=5, random_state=random_state)),
+            ("target_enc", TargetEncoder(target_type="continuous", smooth="auto", cv=cv_splitter)),
             ("scaler", StandardScaler()),
         ])
     else:
